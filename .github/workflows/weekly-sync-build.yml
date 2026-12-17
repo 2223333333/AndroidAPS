@@ -1,0 +1,161 @@
+name: Weekly upstream sync and Tidpool AAPS build
+
+on:
+  push:
+    branches:
+      - master
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: aaps-weekly-sync-build
+  cancel-in-progress: false
+
+jobs:
+  sync-build-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout current master
+        uses: actions/checkout@v5
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Reset master to upstream and reapply the maintained integration
+        run: |
+          set -euo pipefail
+
+          OLD_MASTER="$(git rev-parse refs/remotes/origin/master)"
+          mkdir -p "$RUNNER_TEMP/aaps-automation"
+          cp .github/workflows/weekly-sync-build.yml "$RUNNER_TEMP/aaps-automation/weekly-sync-build.yml"
+          cp .github/scripts/apply-tidbrowser-browser.py "$RUNNER_TEMP/aaps-automation/apply-tidbrowser-browser.py"
+
+          git remote add upstream https://github.com/nightscout/AndroidAPS.git
+          git fetch upstream master
+          git reset --hard upstream/master
+
+          mkdir -p .github/workflows .github/scripts
+          cp "$RUNNER_TEMP/aaps-automation/weekly-sync-build.yml" .github/workflows/weekly-sync-build.yml
+          cp "$RUNNER_TEMP/aaps-automation/apply-tidbrowser-browser.py" .github/scripts/apply-tidbrowser-browser.py
+
+          python3 .github/scripts/apply-tidbrowser-browser.py
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/workflows/weekly-sync-build.yml .github/scripts/apply-tidbrowser-browser.py \
+            plugins/sync/src/androidMain/kotlin/app/aaps/plugins/sync/tidepool/auth/AuthFlowOut.kt \
+            app/src/main/AndroidManifest.xml
+          git commit -m "Sync upstream master and reapply Tidpool browser support"
+          git push --force-with-lease=refs/heads/master:"$OLD_MASTER" origin HEAD:master
+
+      - name: Prepare signing credentials
+        env:
+          S_KEYSTORE_SET: ${{ secrets.KEYSTORE_SET }}
+          S_KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          S_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          S_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          S_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          S_MACRO_REPO_TOKEN: ${{ secrets.MACRO_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$S_MACRO_REPO_TOKEN" ]]; then
+            echo "::error::Missing repository secret MACRO_REPO_TOKEN. It must allow Contents read/write on 2223333333/2223333333."
+            exit 1
+          fi
+
+          if [[ -n "$S_KEYSTORE_SET" ]]; then
+            DECODED="$(printf '%s' "$S_KEYSTORE_SET" | base64 -d)"
+            IFS='|' read -r KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD <<< "$DECODED"
+          else
+            KEYSTORE_BASE64="$S_KEYSTORE_BASE64"
+            KEYSTORE_PASSWORD="$S_KEYSTORE_PASSWORD"
+            KEY_ALIAS="$S_KEY_ALIAS"
+            KEY_PASSWORD="$S_KEY_PASSWORD"
+          fi
+
+          for pair in \
+            "KEYSTORE_BASE64:$KEYSTORE_BASE64" \
+            "KEYSTORE_PASSWORD:$KEYSTORE_PASSWORD" \
+            "KEY_ALIAS:$KEY_ALIAS" \
+            "KEY_PASSWORD:$KEY_PASSWORD"; do
+            name="${pair%%:*}"
+            value="${pair#*:}"
+            if [[ -z "$value" ]]; then
+              echo "::error::Missing signing value: $name"
+              exit 1
+            fi
+            echo "::add-mask::$value"
+          done
+          echo "::add-mask::$S_MACRO_REPO_TOKEN"
+
+          DELIM="AAPS_ENV_$(openssl rand -hex 16)"
+          {
+            printf 'KEYSTORE_BASE64<<%s\n%s\n%s\n' "$DELIM" "$KEYSTORE_BASE64" "$DELIM"
+            printf 'KEYSTORE_PASSWORD<<%s\n%s\n%s\n' "$DELIM" "$KEYSTORE_PASSWORD" "$DELIM"
+            printf 'KEY_ALIAS<<%s\n%s\n%s\n' "$DELIM" "$KEY_ALIAS" "$DELIM"
+            printf 'KEY_PASSWORD<<%s\n%s\n%s\n' "$DELIM" "$KEY_PASSWORD" "$DELIM"
+          } >> "$GITHUB_ENV"
+
+      - name: Decode keystore
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/keystore"
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/keystore/keystore.jks"
+          chmod 600 "$RUNNER_TEMP/keystore/keystore.jks"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Build signed fullRelease APKs
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew :app:assembleFullRelease :wear:assembleFullRelease \
+            --no-daemon \
+            -Dorg.gradle.jvmargs="-Xmx5g -XX:+UseParallelGC -Xss4m" \
+            -Dkotlin.daemon.jvm.options="-Xmx2g" \
+            -Dkotlin.compiler.execution.strategy="in-process" \
+            -Dorg.gradle.workers.max=2 \
+            -Dorg.gradle.caching=true \
+            -Pandroid.injected.signing.store.file="$RUNNER_TEMP/keystore/keystore.jks" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+
+      - name: Prepare stable release filenames
+        run: |
+          set -euo pipefail
+          APP_APK="$(find app/build/outputs/apk/full/release -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          WEAR_APK="$(find wear/build/outputs/apk/full/release -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          test -n "$APP_APK" && test -s "$APP_APK"
+          test -n "$WEAR_APK" && test -s "$WEAR_APK"
+          cp "$APP_APK" "$RUNNER_TEMP/aaps-latest.apk"
+          cp "$WEAR_APK" "$RUNNER_TEMP/aaps-wear-latest.apk"
+          ls -lh "$RUNNER_TEMP/aaps-latest.apk" "$RUNNER_TEMP/aaps-wear-latest.apk"
+
+      - name: Publish APKs to the MacroDroid files repository
+        env:
+          GH_TOKEN: ${{ secrets.MACRO_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          REPO="2223333333/2223333333"
+          if ! gh release view latest --repo "$REPO" >/dev/null 2>&1; then
+            gh release create latest --repo "$REPO" --target main \
+              --title "AAPS latest" \
+              --notes "Automatically refreshed from nightscout/AndroidAPS master. Contains the signed fullRelease APKs with com.tidbrowser Tidepool login support."
+          fi
+          gh release upload latest "$RUNNER_TEMP/aaps-latest.apk" "$RUNNER_TEMP/aaps-wear-latest.apk" \
+            --repo "$REPO" --clobber
+          echo "Published stable assets in $REPO/releases/latest"
+
+# Harmless commit to trigger the initial automated sync/build after setup.

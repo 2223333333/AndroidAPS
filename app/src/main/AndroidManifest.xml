@@ -32,6 +32,10 @@
     <!-- To receive data from Aidex -->
     <uses-permission android:name="com.microtechmd.cgms.aidex.permissions.RECEIVE_BG_ESTIMATE" />
 
+    <queries>
+        <package android:name="com.tidbrowser" />
+    </queries>
+
     <application
         android:name="app.aaps.MainApp"
         android:allowBackup="false"

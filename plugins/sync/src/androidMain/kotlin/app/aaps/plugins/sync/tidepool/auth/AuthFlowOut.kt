@@ -24,6 +24,8 @@ import net.openid.appauth.AuthorizationService
 import net.openid.appauth.AuthorizationServiceConfiguration
 import net.openid.appauth.ResponseTypeValues
 import net.openid.appauth.browser.BrowserAllowList
+import net.openid.appauth.browser.BrowserDescriptor
+import net.openid.appauth.browser.BrowserMatcher
 import net.openid.appauth.browser.VersionedBrowserMatcher
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -85,7 +87,13 @@ class AuthFlowOut(
                     BrowserAllowList(
                         VersionedBrowserMatcher.CHROME_CUSTOM_TAB,
                         VersionedBrowserMatcher.FIREFOX_CUSTOM_TAB,
-                        VersionedBrowserMatcher.SAMSUNG_CUSTOM_TAB
+                        VersionedBrowserMatcher.SAMSUNG_CUSTOM_TAB,
+                        // Permit the user's Tidepool browser. AppAuth uses a Custom Tab if the
+                        // browser provides one, otherwise it opens the normal HTTPS handler.
+                        object : BrowserMatcher {
+                            override fun matches(browser: BrowserDescriptor): Boolean =
+                                browser.packageName == "com.tidbrowser"
+                        }
                     )
                 )
                 .build()
